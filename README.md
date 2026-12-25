@@ -80,7 +80,7 @@ cp RMS_Meter.jsfx ~/.config/REAPER/Effects/Meters/
 ### 3. Load it
 
 In REAPER's **FX browser**, open the **JS** category and double-click
-**“RMS Meter (Peak / RMS / LUFS)”**.
+**“RMS Meter [ ivan deus ]”**.
 
 If it is not listed, right-click inside the FX browser and choose
 **Scan for new plugins**, or restart REAPER.
