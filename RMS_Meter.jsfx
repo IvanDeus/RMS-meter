@@ -1,0 +1,596 @@
+// =====================================================================
+//  RMS METER   peak / RMS / loudness meter        (JSFX for REAPER)
+//  -----------------------------------------------------------------
+//  v1.0.1  -  stereo  -  click anywhere in the meter to reset holds
+//
+//  * sample peak + peak hold + clip detection
+//  * optional 4x true-peak (inter-sample) estimate
+//  * RMS with a true rectangular sliding window (50 - 1000 ms)
+//  * ITU-R BS.1770-4 K-weighted loudness:
+//        momentary   M = 400 ms window
+//        short-term  S = 3 s window
+//  * stereo correlation (-1 .. +1)
+//
+//  Install:  copy this file into
+//      %APPDATA%\REAPER\Effects\                      (Windows)
+//      ~/Library/Application Support/REAPER/Effects   (macOS)
+//      ~/.config/REAPER/Effects                       (Linux)
+//  then add it from REAPER's FX browser (category "JS").
+//
+//  The plug-in passes audio through untouched - it only measures.
+// =====================================================================
+
+desc:RMS Meter [ ivan deus ]
+tags: meter analysis loudness
+author:Qwen
+
+in_pin:Left
+in_pin:Right
+out_pin:Left
+out_pin:Right
+
+slider1:300<50,1000,10>RMS window (ms)
+slider2:1500<0,5000,100>Peak hold (ms)
+slider3:18<3,60,1>Peak fall (dB/s)
+slider4:1<0,1,1{Off,On}>True-peak estimate (4x)
+slider5:1<0,1,1{Off,On}>Loudness readout (LUFS)
+slider6:1<0,1,1{Off,On}>Clear clip on play start
+
+
+// =====================================================================
+@init
+// =====================================================================
+
+// ---------------- display range --------------------------------------
+db_lo  = -60;      // bottom of the meters
+db_hi  = 0;        // top of the meters
+th_lo  = -18;      // green  -> yellow
+th_mid = -6;       // yellow -> red
+
+kd = 8.6858896380650365;   // 20 / ln(10)  amplitude -> dB
+kp = 4.3429448190325182;   // 10 / ln(10)  power -> dB
+
+// log() floors.  EEL2 number literals are plain decimal only - there is no
+// 1e-6 / 1e-12 style scientific notation, so these are spelled out.
+tiny_a = 0.000001;                    // amplitude floor  (-120 dBFS)
+tiny_p = 0.000000000001;              // power floor
+tiny_c = 0.00000000000000000001;      // correlation denominator guard
+
+// ---------------- buffer sizes ---------------------------------------
+ns3  = max(2, floor(srate*3 + 0.5));          // 3 s   (short-term loudness)
+n3   = ns3 + 2;                         // ring for the 3 s window
+nw   = max(2, floor(srate*1 + 0.5)) + 2;      // ring for the RMS window (<= 1 s)
+n400 = max(2, floor(srate*0.4 + 0.5));        // 400 ms (momentary loudness)
+
+// ---------------- sample memory map -----------------------------------
+// In EEL2 "buf[i]" means "the value of buf, plus i", so buffers are laid
+// out explicitly in one block here instead of relying on the variable
+// being allocated for us.
+m_kbl  = 0;                 // K-weighted squares, left    (n3 entries)
+m_kbr  = m_kbl + n3;        // K-weighted squares, right   (n3 entries)
+m_rbl  = m_kbr + n3;        // plain squares, left         (nw entries)
+m_rbr  = m_rbl + nw;        // plain squares, right        (nw entries)
+memtop = m_rbr + nw;
+memset(0, 0, memtop);       // start from silence
+
+// ---------------- pointers -------------------------------------------
+p3 = 0;             // loudness ring : write position
+q4 = n3 - n400;     // loudness ring : read position, 400 ms behind
+pr = 0;             // RMS ring : write position
+qr = 0;             // RMS ring : read position, nwin behind
+cnt = 0;            // samples seen (window warm-up)
+
+// ---------------- running sums ---------------------------------------
+s3l = 0;  s3r = 0;      // K-weighted squares, 3 s window
+s4l = 0;  s4r = 0;      // K-weighted squares, 400 ms window
+srl = 0;  srr = 0;      // plain squares, RMS window
+
+// ---------------- K-weighting filter state ----------------------------
+k1l = 0;  k2l = 0;  k1r = 0;  k2r = 0;      // stage 1 (high shelf)
+h1l = 0;  h2l = 0;  h1r = 0;  h2r = 0;      // stage 2 (RLB high pass)
+
+// ---------------- K-weighting coefficients (ITU-R BS.1770-4) ----------
+// stage 1: high shelf, ~+4 dB above 2 kHz
+f0 = 1681.974450955533;
+gg = 3.999843853973347;
+qq = 0.7071752369554196;
+kk = tan($pi*f0/srate);
+vh = 10^(gg*0.05);
+vb = vh^0.4996667741545416;
+dn = 1 + kk/qq + kk*kk;
+b0s = (vh + vb*kk/qq + kk*kk)/dn;
+b1s = 2*(kk*kk - vh)/dn;
+b2s = (vh - vb*kk/qq + kk*kk)/dn;
+a1s = 2*(kk*kk - 1)/dn;
+a2s = (1 - kk/qq + kk*kk)/dn;
+
+// stage 2: RLB high pass, ~38 Hz   (b = 1, -2, 1)
+f0b = 38.13547087602444;
+qb  = 0.5003270373238773;
+kh  = tan($pi*f0b/srate);
+dh  = 1 + kh/qb + kh*kh;
+a1h = 2*(kh*kh - 1)/dh;
+a2h = (1 - kh/qb + kh*kh)/dh;
+
+// ---------------- meter state -----------------------------------------
+pk_l = 0;   pk_r = 0;               // peak accumulators for this block
+pb_l = -120; pb_r = -120;           // peak bars (dB, with fall)
+ph_l = -120; ph_r = -120;           // peak holds (dB)
+pht_l = 0;  pht_r = 0;              // hold timers (s)
+rms_l = -120; rms_r = -120;         // RMS values (dB)
+rmsb_l = -120; rmsb_r = -120;       // RMS bars (dB, with fall)
+clip_l = 0; clip_r = 0;             // clip flags
+lastplay = -1;
+
+// ---------------- correlation -----------------------------------------
+ca  = exp(-1/(0.30*srate));         // 300 ms smoother
+cl2 = 0;  cr2 = 0;  clr = 0;
+corr = 0;
+
+// ---------------- true-peak history -----------------------------------
+tp_l0 = 0;  tp_l1 = 0;  tp_l2 = 0;
+tp_r0 = 0;  tp_r1 = 0;  tp_r2 = 0;
+
+// ---------------- RMS window ------------------------------------------
+nwin = max(8, min(nw-2, floor(slider1*0.001*srate)));
+
+// ---------------- 4x inter-sample peak estimate ------------------------
+// Catmull-Rom through the last four samples. The segment is evaluated one
+// sample behind the input, so no look-ahead is needed.
+function tpeak(p0 p1 p2 p3) local(wa wb wc wd tt acc wy)
+(
+  wa = 0.5*(2*p1);
+  wb = 0.5*(p2 - p0);
+  wc = 0.5*(2*p0 - 5*p1 + 4*p2 - p3);
+  wd = 0.5*(3*p1 - p0 - 3*p2 + p3);
+  acc = 0;
+  tt = 0.25;
+  loop(3,
+    wy = wa + tt*(wb + tt*(wc + tt*wd));
+    abs(wy) > acc ? acc = abs(wy);
+    tt += 0.25;
+  );
+  acc;
+);
+
+
+// =====================================================================
+@slider
+// =====================================================================
+
+nwin = max(8, min(nw-2, floor(slider1*0.001*srate)));
+
+// move the read pointer so that it trails the write pointer by nwin,
+// then rebuild the running sum for the new window length
+qr = pr - nwin;
+qr < 0 ? qr += nw;
+qr >= nw ? qr -= nw;
+
+srl = 0;
+srr = 0;
+i = 0;
+while (i < nwin) (
+  j = qr + i;
+  j >= nw ? j -= nw;
+  srl += m_rbl[j];
+  srr += m_rbr[j];
+  i += 1;
+);
+
+
+// =====================================================================
+@sample
+// =====================================================================
+
+// ---------------- true peak (optional) --------------------------------
+slider4 > 0.5 ? (
+  yv = tpeak(tp_l2, tp_l1, tp_l0, spl0);
+  tp_l2 = tp_l1;  tp_l1 = tp_l0;  tp_l0 = spl0;
+  yv > pk_l ? pk_l = yv;
+  yv = tpeak(tp_r2, tp_r1, tp_r0, spl1);
+  tp_r2 = tp_r1;  tp_r1 = tp_r0;  tp_r0 = spl1;
+  yv > pk_r ? pk_r = yv;
+);
+
+// ---------------- sample peak + clip ----------------------------------
+xa = abs(spl0);
+xa > pk_l ? pk_l = xa;
+xa >= 1 ? clip_l = 1;
+xb = abs(spl1);
+xb > pk_r ? pk_r = xb;
+xb >= 1 ? clip_r = 1;
+
+// ---------------- K-weighting : left ----------------------------------
+xv = spl0;
+y1 = b0s*xv + k1l;
+k1l = b1s*xv - a1s*y1 + k2l;
+k2l = b2s*xv - a2s*y1;
+y2 = y1 + h1l;
+h1l = -2*y1 - a1h*y2 + h2l;
+h2l = y1 - a2h*y2;
+
+sq = y2*y2;
+s3l += sq - m_kbl[p3];
+s4l += sq - m_kbl[q4];
+m_kbl[p3] = sq;
+
+// ---------------- K-weighting : right ---------------------------------
+xv = spl1;
+y1 = b0s*xv + k1r;
+k1r = b1s*xv - a1s*y1 + k2r;
+k2r = b2s*xv - a2s*y1;
+y2 = y1 + h1r;
+h1r = -2*y1 - a1h*y2 + h2r;
+h2r = y1 - a2h*y2;
+
+sq = y2*y2;
+s3r += sq - m_kbr[p3];
+s4r += sq - m_kbr[q4];
+m_kbr[p3] = sq;
+
+// ---------------- RMS ring --------------------------------------------
+sq = spl0*spl0;
+srl += sq - m_rbl[qr];
+m_rbl[pr] = sq;
+sq = spl1*spl1;
+srr += sq - m_rbr[qr];
+m_rbr[pr] = sq;
+
+// ---------------- correlation -----------------------------------------
+cd = 1 - ca;
+cl2 += (spl0*spl0 - cl2)*cd;
+cr2 += (spl1*spl1 - cr2)*cd;
+clr += (spl0*spl1 - clr)*cd;
+
+// ---------------- advance ring pointers -------------------------------
+p3 += 1;   p3 >= n3 ? p3 = 0;
+q4 += 1;   q4 >= n3 ? q4 = 0;
+pr += 1;   pr >= nw ? pr = 0;
+qr += 1;   qr >= nw ? qr = 0;
+cnt += 1;
+
+
+// =====================================================================
+@block
+// =====================================================================
+
+dt = samplesblock/srate;
+
+// ---------------- peak bars + holds -----------------------------------
+dl = log(max(pk_l, tiny_a))*kd;
+dr = log(max(pk_r, tiny_a))*kd;
+
+pb_l = max(dl, pb_l - slider3*dt);
+pb_r = max(dr, pb_r - slider3*dt);
+
+dl >= ph_l ? ( ph_l = dl;  pht_l = 0; );
+dl <  ph_l ? ( pht_l += dt; );
+pht_l*1000 > slider2 ? ( ph_l = max(dl, ph_l - 24*dt); );
+ph_l < db_lo - 40 ? ph_l = db_lo - 40;
+
+dr >= ph_r ? ( ph_r = dr;  pht_r = 0; );
+dr <  ph_r ? ( pht_r += dt; );
+pht_r*1000 > slider2 ? ( ph_r = max(dr, ph_r - 24*dt); );
+ph_r < db_lo - 40 ? ph_r = db_lo - 40;
+
+// ---------------- RMS -------------------------------------------------
+dw = max(1, min(cnt, nwin));
+rms_l = log(max(srl/dw, tiny_p))*kp;
+rms_r = log(max(srr/dw, tiny_p))*kp;
+rmsb_l = max(rms_l, rmsb_l - 30*dt);
+rmsb_r = max(rms_r, rmsb_r - 30*dt);
+
+// ---------------- clear clip on play start ----------------------------
+slider6 > 0.5 && play_state == 1 && lastplay != 1 ? (
+  clip_l = 0;
+  clip_r = 0;
+);
+lastplay = play_state;
+
+// ---------------- reset block accumulators ----------------------------
+pk_l = 0;
+pk_r = 0;
+
+
+// =====================================================================
+@gfx 640 380
+// =====================================================================
+
+gw = gfx_w;
+gh = gfx_h;
+
+// ---------------- background ------------------------------------------
+gfx_set(0.043, 0.051, 0.063, 1);
+gfx_rect(0, 0, gw, gh);
+
+// ---------------- header ----------------------------------------------
+gfx_set(0.070, 0.082, 0.098, 1);
+gfx_rect(0, 0, gw, 25);
+gfx_set(0.24, 0.72, 0.66, 1);
+gfx_rect(0, 25, gw, 1);
+
+gfx_setfont(1, "Arial", 13, $'b');
+gfx_set(0.88, 0.93, 0.97, 1);
+gfx_x = 12;  gfx_y = 5;
+gfx_drawstr("RMS METER");
+
+gfx_setfont(2, "Arial", 9);
+gfx_set(0.40, 0.47, 0.55, 1);
+gw > 560 ? (
+  gfx_x = 146;  gfx_y = 8;
+  gfx_drawstr("PEAK / RMS / LOUDNESS");
+);
+
+sprintf(#S, "RMS %d ms", floor(slider1));
+gfx_x = gw - 14;  gfx_y = 8;
+gfx_drawstr(#S, 2|256);
+
+// ---------------- geometry --------------------------------------------
+gmt = 44;                   // top of the bars
+gmb = gh - 26;              // bottom of the bars
+gmh = max(60, gmb - gmt);
+gsc = gmh/(db_hi - db_lo);  // pixels per dB
+
+gbw = floor(min(58, max(22, gw*0.062)));   // bar width
+gxl = 54;
+gxr = gxl + gbw + 10;
+gpx = gxr + gbw + 20;                      // panel left edge
+gpw = max(150, gw - gpx - 12);
+
+gzs  = min(1, gpw/430);                 // shrink the type in small windows
+gfs1 = max(12, floor(26*gzs));
+gfs2 = max(10, floor(18*gzs));
+gfs3 = max(9,  floor(16*gzs));
+gfs4 = max(9,  floor(15*gzs));
+glab = gpw > 300;                       // is there room for the row labels?
+
+// ---------------- bar backgrounds -------------------------------------
+gfx_set(0.13, 0.16, 0.20, 1);
+gfx_rect(gxl-1, gmt-1, gbw+2, gmh+2);
+gfx_rect(gxr-1, gmt-1, gbw+2, gmh+2);
+gfx_set(0.016, 0.020, 0.026, 1);
+gfx_rect(gxl, gmt, gbw, gmh);
+gfx_rect(gxr, gmt, gbw, gmh);
+
+// ---------------- grid + dB scale -------------------------------------
+gfx_setfont(3, "Consolas", 9);
+gi = 0;
+while (gi < 6) (
+  gdb  = -12*gi;
+  gyy  = gmb - (gdb - db_lo)*gsc;
+  gfx_set(0.115, 0.140, 0.170, 1);
+  gfx_rect(gxl, gyy, gxr + gbw - gxl, 1);
+  sprintf(#S, "%d", gdb);
+  gfx_set(0.40, 0.46, 0.54, 1);
+  gfx_x = gxl - 8;  gfx_y = gyy - 5;
+  gfx_drawstr(#S, 2|256);
+  gfx_set(0.26, 0.31, 0.37, 1);
+  gfx_rect(gxl - 6, gyy, 5, 1);
+  gi += 1;
+);
+
+// ---------------- RMS bars --------------------------------------------
+gw3 = gbw - 2;
+gfx_set(0.09, 0.60, 0.34, 0.92);
+gv = min(rmsb_l, th_lo);
+gv > db_lo ? (
+  gyy = gmb - (gv - db_lo)*gsc;
+  gfx_rect(gxl+1, gyy, gw3, gmb - gyy);
+);
+rmsb_l > th_lo ? (
+  gfx_set(0.82, 0.66, 0.10, 0.92);
+  gv = min(rmsb_l, th_mid);
+  gyy = gmb - (gv - db_lo)*gsc;
+  gfx_rect(gxl+1, gyy, gw3, gmb - (th_lo - db_lo)*gsc - gyy);
+);
+rmsb_l > th_mid ? (
+  gfx_set(0.86, 0.16, 0.14, 0.95);
+  gv = min(rmsb_l, db_hi);
+  gyy = gmb - (gv - db_lo)*gsc;
+  gfx_rect(gxl+1, gyy, gw3, gmb - (th_mid - db_lo)*gsc - gyy);
+);
+
+gfx_set(0.09, 0.60, 0.34, 0.92);
+gv = min(rmsb_r, th_lo);
+gv > db_lo ? (
+  gyy = gmb - (gv - db_lo)*gsc;
+  gfx_rect(gxr+1, gyy, gw3, gmb - gyy);
+);
+rmsb_r > th_lo ? (
+  gfx_set(0.82, 0.66, 0.10, 0.92);
+  gv = min(rmsb_r, th_mid);
+  gyy = gmb - (gv - db_lo)*gsc;
+  gfx_rect(gxr+1, gyy, gw3, gmb - (th_lo - db_lo)*gsc - gyy);
+);
+rmsb_r > th_mid ? (
+  gfx_set(0.86, 0.16, 0.14, 0.95);
+  gv = min(rmsb_r, db_hi);
+  gyy = gmb - (gv - db_lo)*gsc;
+  gfx_rect(gxr+1, gyy, gw3, gmb - (th_mid - db_lo)*gsc - gyy);
+);
+
+// ---------------- peak markers ----------------------------------------
+pb_l > db_lo ? (
+  gfx_set(0.62, 0.95, 0.86, 1);
+  gyy = gmb - (min(pb_l, db_hi) - db_lo)*gsc;
+  gfx_rect(gxl+1, gyy-1, gw3, 2);
+);
+pb_r > db_lo ? (
+  gfx_set(0.62, 0.95, 0.86, 1);
+  gyy = gmb - (min(pb_r, db_hi) - db_lo)*gsc;
+  gfx_rect(gxr+1, gyy-1, gw3, 2);
+);
+
+// ---------------- peak hold markers -----------------------------------
+ph_l > db_lo ? (
+  gfx_set(1, 1, 1, 0.85);
+  gyy = gmb - (min(ph_l, db_hi) - db_lo)*gsc;
+  gfx_rect(gxl+1, gyy, gw3, 1);
+);
+ph_r > db_lo ? (
+  gfx_set(1, 1, 1, 0.85);
+  gyy = gmb - (min(ph_r, db_hi) - db_lo)*gsc;
+  gfx_rect(gxr+1, gyy, gw3, 1);
+);
+
+// ---------------- clip LEDs -------------------------------------------
+clip_l ? ( gfx_set(1, 0.22, 0.15, 1); ) : ( gfx_set(0.11, 0.13, 0.16, 1); );
+gfx_rect(gxl, gmt-9, gbw, 4);
+clip_r ? ( gfx_set(1, 0.22, 0.15, 1); ) : ( gfx_set(0.11, 0.13, 0.16, 1); );
+gfx_rect(gxr, gmt-9, gbw, 4);
+
+// ---------------- channel tags ----------------------------------------
+gfx_setfont(4, "Arial", 9, $'b');
+gfx_set(0.48, 0.55, 0.63, 1);
+gfx_x = gxl + gbw*0.5;  gfx_y = gmb + 6;
+gfx_drawstr("L", 1|256);
+gfx_x = gxr + gbw*0.5;
+gfx_drawstr("R", 1|256);
+
+// ---------------- panel -----------------------------------------------
+gfx_set(0.056, 0.066, 0.080, 1);
+gfx_rect(gpx, gmt, gpw, gmh);
+gfx_set(0.22, 0.62, 0.57, 0.75);
+gfx_rect(gpx, gmt, 2, gmh);
+
+gr1 = gmt + 8;
+gr2 = gr1 + gmh*0.245;
+gr3 = gr2 + gmh*0.245;
+gr4 = min(gr3 + gmh*0.245, gmb - 42);
+
+gc1 = gpx + gpw*0.42;
+gc2 = gpx + gpw*0.80;
+
+// ---- row 1 : peak (hold)
+gfx_setfont(5, "Arial", 9, $'b');
+gfx_set(0.38, 0.45, 0.53, 1);
+glab ? (
+  gfx_x = gpx + 14;  gfx_y = gr1 + 12;
+  gfx_drawstr("PEAK");
+);
+
+gfx_setfont(6, "Consolas", gfs1, $'b');
+gfx_set(0.93, 0.96, 0.99, 1);
+ph_l < -99 ? ( strcpy(#S, "-inf"); ) : ( sprintf(#S, "%.1f", ph_l); );
+gfx_x = gc1;  gfx_y = gr1;
+gfx_drawstr(#S, 2|256);
+ph_r < -99 ? ( strcpy(#S, "-inf"); ) : ( sprintf(#S, "%.1f", ph_r); );
+gfx_x = gc2;  gfx_y = gr1;
+gfx_drawstr(#S, 2|256);
+
+gfx_setfont(7, "Arial", 9);
+gfx_set(0.38, 0.45, 0.53, 1);
+glab ? (
+  gfx_x = gc1 + 8;  gfx_y = gr1 + 10;
+  gfx_drawstr("L");
+  gfx_x = gc2 + 8;
+  gfx_drawstr("R");
+);
+
+gfx_setfont(8, "Arial", 9);
+gfx_set(0.32, 0.38, 0.46, 1);
+gfx_x = gpx + gpw - 14;  gfx_y = gr1 + 10;
+gfx_drawstr("dBFS", 2|256);
+
+// ---- row 2 : rms
+gfx_setfont(9, "Arial", 9, $'b');
+gfx_set(0.38, 0.45, 0.53, 1);
+glab ? (
+  gfx_x = gpx + 14;  gfx_y = gr2 + 8;
+  gfx_drawstr("RMS");
+);
+
+gfx_setfont(10, "Consolas", gfs2, $'b');
+gfx_set(0.55, 0.88, 0.78, 1);
+rms_l < -99 ? ( strcpy(#S, "-inf"); ) : ( sprintf(#S, "%.1f", rms_l); );
+gfx_x = gc1;  gfx_y = gr2;
+gfx_drawstr(#S, 2|256);
+rms_r < -99 ? ( strcpy(#S, "-inf"); ) : ( sprintf(#S, "%.1f", rms_r); );
+gfx_x = gc2;  gfx_y = gr2;
+gfx_drawstr(#S, 2|256);
+
+gfx_setfont(11, "Arial", 9);
+gfx_set(0.32, 0.38, 0.46, 1);
+gfx_x = gpx + gpw - 14;  gfx_y = gr2 + 6;
+gfx_drawstr("dBFS", 2|256);
+
+// ---- row 3 : loudness
+gd4 = max(1, min(cnt, n400));
+glm = -0.691 + log(max((s4l + s4r)/gd4, tiny_p))*kp;
+gd3 = max(1, min(cnt, n3));
+gls = -0.691 + log(max((s3l + s3r)/gd3, tiny_p))*kp;
+
+gfx_setfont(12, "Arial", 9, $'b');
+gfx_set(0.38, 0.45, 0.53, 1);
+glab ? (
+  gfx_x = gpx + 14;  gfx_y = gr3 + 8;
+  gfx_drawstr("LOUDNESS");
+);
+
+gfx_setfont(13, "Consolas", gfs3, $'b');
+slider5 > 0.5 ? (
+  gfx_set(0.95, 0.78, 0.45, 1);
+  glm < -99 ? ( strcpy(#S, "M -inf"); ) : ( sprintf(#S, "M %.1f", glm); );
+  gfx_x = gc1;  gfx_y = gr3 + 1;
+  gfx_drawstr(#S, 2|256);
+  gls < -99 ? ( strcpy(#S, "S -inf"); ) : ( sprintf(#S, "S %.1f", gls); );
+  gfx_x = gc2;  gfx_y = gr3 + 1;
+  gfx_drawstr(#S, 2|256);
+) : (
+  gfx_set(0.30, 0.35, 0.42, 1);
+  gfx_x = gc1;  gfx_y = gr3 + 1;
+  gfx_drawstr("M --", 2|256);
+  gfx_x = gc2;  gfx_y = gr3 + 1;
+  gfx_drawstr("S --", 2|256);
+);
+
+gfx_setfont(14, "Arial", 9);
+gfx_set(0.32, 0.38, 0.46, 1);
+gfx_x = gpx + gpw - 14;  gfx_y = gr3 + 5;
+gfx_drawstr("LUFS", 2|256);
+
+// ---- row 4 : correlation
+gfx_setfont(15, "Arial", 9, $'b');
+gfx_set(0.38, 0.45, 0.53, 1);
+glab ? (
+  gfx_x = gpx + 14;  gfx_y = gr4 + 4;
+  gfx_drawstr("CORRELATION");
+);
+
+corr = clr/sqrt(max(cl2*cr2, tiny_c));
+corr > 1 ? corr = 1;
+corr < -1 ? corr = -1;
+
+gfx_setfont(16, "Consolas", gfs4, $'b');
+gfx_set(0.80, 0.86, 0.92, 1);
+sprintf(#S, "%+.2f", corr);
+gfx_x = gc2;  gfx_y = gr4;
+gfx_drawstr(#S, 2|256);
+
+gbw2 = (gc2 - gc1)*0.9;
+gbx  = gc1 - gbw2*0.5;
+gby  = min(gr4 + 24, gmb - 12);
+gfx_set(0.10, 0.12, 0.15, 1);
+gfx_rect(gbx, gby, gbw2, 7);
+corr >= 0 ? (
+  gfx_set(0.18, 0.66, 0.52, 1);
+  gfx_rect(gbx + gbw2*0.5, gby+1, gbw2*0.5*corr, 5);
+) : (
+  gfx_set(0.78, 0.42, 0.18, 1);
+  gfx_rect(gbx + gbw2*0.5 + gbw2*0.5*corr, gby+1, -gbw2*0.5*corr, 5);
+);
+gfx_set(0.42, 0.49, 0.57, 1);
+gfx_rect(gbx + gbw2*0.5, gby-1, 1, 9);
+
+// ---------------- footer ----------------------------------------------
+gfx_setfont(2, "Arial", 9);
+gfx_set(0.30, 0.35, 0.42, 1);
+gfx_x = gpx + 14;  gfx_y = gh - 15;
+gfx_drawstr("click to reset peak hold / clip");
+
+// ---------------- click to reset --------------------------------------
+mouse_cap & 1 ? (
+  ph_l = -120;  ph_r = -120;
+  pht_l = 0;    pht_r = 0;
+  clip_l = 0;   clip_r = 0;
+);
