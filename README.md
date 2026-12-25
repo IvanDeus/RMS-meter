@@ -49,8 +49,7 @@ It is a **pass-through** effect: audio is never modified, only measured.
 
 ![RMS Meter UI](ui_preview.png)
 
-*Rendered from the plug-in's own `@gfx` drawing code by the test harness. Fonts are a
-stand-in for the preview; inside REAPER the readouts use Arial / Consolas.*
+*Rendered inside REAPER the readouts use Arial / Consolas.*
 
 ## Installation
 
